@@ -1,0 +1,16 @@
+{
+  "id": "394f537a-fc7c-47bc-8924-cc9faccdce0f",
+  "scriptName": "姬姒-界面v8",
+  "findRegex": "<StatusPlaceHolderImpl/>",
+  "trimStrings": [],
+  "placement": [
+    2
+  ],
+  "disabled": false,
+  "markdownOnly": true,
+  "promptOnly": false,
+  "runOnEdit": true,
+  "substituteRegex": 0,
+  "minDepth": null,
+  "maxDepth": null
+}

@@ -1,0 +1,17 @@
+{
+  "name": "jisi-status-bar-v11",
+  "private": true,
+  "type": "module",
+  "description": "姬姒-界面v11: v8 status bar patched to read Memoria memoria_data.scene_ui",
+  "scripts": {
+    "extract": "node src/extract-v8.mjs",
+    "build": "node src/build-v11.mjs",
+    "test": "node test/harness.mjs"
+  },
+  "devDependencies": {
+    "jquery": "^3.7.1",
+    "jsdom": "^26.1.0",
+    "lodash": "^4.17.21",
+    "vue": "^3.5.13"
+  }
+}

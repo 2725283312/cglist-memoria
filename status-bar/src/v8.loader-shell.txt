@@ -1,0 +1,23 @@
+```
+<body>
+<script>
+(function () {
+  var b64 = '@@B64@@';
+  var bin = atob(b64), u8 = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  var doc = new DOMParser().parseFromString(new TextDecoder('utf-8').decode(u8), 'text/html');
+  doc.querySelectorAll('head > style, head > link').forEach(function (n) { document.head.appendChild(document.adoptNode(n)); });
+  Array.prototype.slice.call(doc.body.childNodes).forEach(function (n) {
+    if (n.nodeType === 1 && n.tagName === 'SCRIPT') return;
+    document.body.appendChild(document.adoptNode(n));
+  });
+  doc.querySelectorAll('script').forEach(function (s) {
+    var n = document.createElement('script');
+    for (var j = 0; j < s.attributes.length; j++) n.setAttribute(s.attributes[j].name, s.attributes[j].value);
+    n.textContent = s.textContent;
+    document.body.appendChild(n);
+  });
+})();
+</script>
+</body>
+```
