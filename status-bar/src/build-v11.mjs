@@ -34,6 +34,16 @@ const PATCHES = [
     ['aria label', "'aria-label':'MVU人物关系图'", "'aria-label':'人物关系图'", 1],
     ['map save button label', "'保存到MVU'", "'保存到Memoria'", 1],
     ['map preview note', '不修改真实酒馆MVU。', '不修改 Memoria。', 1],
+    // relation editor: keep the edges list reachable inside save() (the original shadows e with the variables target)
+    ['relation save: capture edges', "const e={type:'message',message_id:d},a=Object.fromEntries(",
+        "const __edges=(()=>{try{return e().edges}catch{return[]}})(),a=Object.fromEntries(", 1],
+    // visible feedback after the Memoria write (runs after 'runtime-missing text', so it matches the patched text)
+    ['map save feedback',
+        "r.value=!1,u.value={},n.refresh(),i('已保存')}catch(e){i(e instanceof ReferenceError?'Memoria 未连接；草稿未保存':e instanceof Error?e.message:'保存失败，草稿已保留')}",
+        "r.value=!1,u.value={},n.refresh(),i('已保存'),__mNotify('ok','已保存：地图布局已写入 Memoria',h)}catch(e){const __m=__mErrText(e);i(__m),__mNotify('err',__m,h)}", 1],
+    ['relation save feedback',
+        "l.value=!1,i.value={},s.value='',t.refresh(),c('已保存')}catch(e){c(e instanceof ReferenceError?'Memoria 未连接；草稿未保存':e instanceof Error?e.message:'保存失败，草稿已保留')}",
+        "l.value=!1,i.value={},s.value='',t.refresh(),c('已保存'),__mNotify('ok','已保存：人物关系已写入 Memoria',d)}catch(e){const __m=__mErrText(e);c(__m),__mNotify('err',__m,d)}", 1],
 ];
 
 const count = (s, x) => s.split(x).length - 1;
@@ -49,13 +59,14 @@ for (const [name, from, to, n] of PATCHES) {
         const endMark = "r.value=!1,u.value={},n.refresh(),i('已保存')}catch(e){";
         const end = html.indexOf(endMark, start);
         if (end < 0 || count(html, endMark) !== 1) throw new Error('map save end marker');
-        const repl = "if(!__mIsLatest(h))return void i('只能在最新楼层编辑：Memoria 写入的是当前进度');o.value=!0,c.value='正在保存…';try{await __mSaveLayout(v,a,m,n.stat,h);if(Ja(h)!==p)throw new Error('上下文已切换，请回原聊天核对保存结果');";
+        const repl = "if(!__mIsLatest(h)){const __w='只能在最新楼层编辑：Memoria 写入的是当前进度';return i(__w),void __mNotify('warn',__w,h)}o.value=!0,c.value='正在保存…';try{await __mSaveLayout(v,a,m,n.stat,h);if(Ja(h)!==p)throw new Error('上下文已切换，请回原聊天核对保存结果');";
         html = html.slice(0, start) + repl + html.slice(end);
     } else {
         const endMark = "l.value=!1,i.value={},s.value='',t.refresh(),c('已保存')}";
         const end = html.indexOf(endMark, start);
         if (end < 0 || count(html, endMark) !== 1) throw new Error('relation save end marker');
-        const repl = "if(!__mIsLatest(d))return void c('只能在最新楼层编辑：Memoria 写入的是当前进度');n.value=!0,r.value='正在保存…';try{await __mSaveRelations(a,o,t.stat);";
+        // __b: the baseline each draft started from (same rule as setField), so untouched stored fields are kept
+        const repl = "if(!__mIsLatest(d)){const __w='只能在最新楼层编辑：Memoria 写入的是当前进度';return c(__w),void __mNotify('warn',__w,d)}n.value=!0,r.value='正在保存…';try{const __b={};for(const __k of Object.keys(a)){const __g=__edges.find(x=>{try{return Xl(x.from,x.to)===__k}catch{return!1}});__b[__k]=__g?(Ql(t.stat,__g.from,__g.to)??{关系性质:__g.missing?'':String(__g.label??'').trim(),备注:''}):null}await __mSaveRelations(a,o,t.stat,__b);";
         html = html.slice(0, start) + repl + html.slice(end);
     }
     log.push([name, 1]);

@@ -1,7 +1,9 @@
 /* ==== 姬姒-界面v11: Memoria adapter (prepended to the v8 module script by src/build-v11.mjs) ====
  * Reads chat[i].variables[swipe].memoria_data.scene_ui = {ui_key: {ui_key, value}} instead of MVU stat_data.
  * Each row's value is the MVU-shaped subtree (世界/姬姒/人物/镜头/行动选项/本轮发生), so the rest of v8 runs unchanged.
- * Writes (map layout, relations) go through window.Memoria.tables.write instead of updateVariablesWith.
+ * Writes (map layout, relations) go through window.Memoria.tables.write instead of updateVariablesWith. JSON columns are
+ * passed as values (objects): Memoria serializes them itself, a pre-stringified value would be stored double-encoded.
+ * Every save ends in a visible note (__mNotify): 已保存 / 保存失败：<原因> / 只能在最新楼层编辑.
  * Aligned with Memoria tmp/v11-template-contract.md + frontend/tables/presets/companion-v11-settlements.js (sSceneUi).
  * __mNormalize() bridges the few places where the settlement's value shape differs from what v8 reads. */
 const __M_CFG = {
@@ -116,11 +118,15 @@ async function __mApi() {
         } catch {}
     }
     if (!M) { try { if (ok(window.parent?.Memoria)) M = window.parent.Memoria; } catch {} }
-    if (!M) throw new ReferenceError('Memoria 未就绪');
+    if (!M) throw Object.assign(new ReferenceError('Memoria 未就绪'), { memoriaMissing: true });
     try { await M.ready; } catch {}
     return M;
 }
 async function __mView(M, t) { const r = await M.tables.read(t); return __mObj(r?.view) ? r.view : {}; }
+/** Memoria decodes JSON cells on read, so a JSON column read back as a string means it was stored double-encoded. */
+function __mAssertDecoded(v, what) {
+    if (typeof v === 'string') throw new Error(`${what} 读回的是字符串（JSON 被重复编码），请检查 Memoria`);
+}
 /** Patch one scene_ui row (found by canonical name) so the floor variable reflects a manual edit before the next settlement. */
 async function __mPatchScene(M, canonical, mutate) {
     const view = await __mView(M, __M_CFG.sceneTable);
@@ -129,7 +135,7 @@ async function __mPatchScene(M, canonical, mutate) {
     const cur = __mParse(view[key]?.[__M_CFG.valueCol]);
     if (!__mObj(cur)) return false;
     const next = mutate(structuredClone(cur));
-    await M.tables.write(__M_CFG.sceneTable, [{ op: 'update', key, values: { [__M_CFG.valueCol]: JSON.stringify(next) } }]);
+    await M.tables.write(__M_CFG.sceneTable, [{ op: 'update', key, values: { [__M_CFG.valueCol]: next } }]);
     return true;
 }
 function __mPos(p) {
@@ -155,8 +161,8 @@ async function __mSaveLayout(zone, positions, before, stat, msgId) {
     const nodes = await __mView(M, __M_CFG.nodesTable);
     const lay = id => { const v = __mParse(nodes[id]?.[__M_CFG.layoutCol]); return __mObj(v) ? v : {}; };
     for (const id of [zone, ...Object.keys(positions)]) if (!__mObj(nodes[id])) throw new Error(`Memoria 地图节点表里找不到 ${id}，未写入`);
-    const ops = [{ op: 'update', key: zone, values: { [__M_CFG.layoutCol]: JSON.stringify({ ...lay(zone), mode: '手动' }) } }];
-    for (const [id, p] of Object.entries(positions)) ops.push({ op: 'update', key: id, values: { [__M_CFG.layoutCol]: JSON.stringify({ ...lay(id), x: p.x, y: p.y }) } });
+    const ops = [{ op: 'update', key: zone, values: { [__M_CFG.layoutCol]: { ...lay(zone), mode: '手动' } } }];
+    for (const [id, p] of Object.entries(positions)) ops.push({ op: 'update', key: id, values: { [__M_CFG.layoutCol]: { ...lay(id), x: p.x, y: p.y } } });
     await M.tables.write(__M_CFG.nodesTable, ops);
     await __mPatchScene(M, __M_CFG.worldKey, w => {
         if (!__mObj(w.地图)) w.地图 = {};
@@ -168,6 +174,7 @@ async function __mSaveLayout(zone, positions, before, stat, msgId) {
         return w;
     });
     const back = await __mView(M, __M_CFG.nodesTable);
+    for (const id of [zone, ...Object.keys(positions)]) __mAssertDecoded(back[id]?.[__M_CFG.layoutCol], `地图节点 ${id}`);
     const rd = id => { const v = __mParse(back[id]?.[__M_CFG.layoutCol]); return __mObj(v) ? v : {}; };
     if (rd(zone).mode !== '手动') throw new Error('未读回手动布局状态，请检查 Memoria');
     for (const [id, p] of Object.entries(positions)) if (!__mSame(__mPos(rd(id)), p)) throw new Error('保存后未读回坐标，请检查 Memoria；当前草稿已保留');
@@ -189,46 +196,106 @@ function __mKnownPeople(stat) {
     return s;
 }
 const __mRelBase = { 亲近: null, 信任: null, 恐惧: null, 利用价值: null, 受欢迎度: null, 价值判断: null };
-/** Relation save (contract v11): t_characters[主体].relations_json = {对象id: {关系, 备注, 亲近, 信任, 恐惧, 利用价值, 受欢迎度, 价值判断, 最近变化}}. */
-async function __mSaveRelations(drafts, time, stat) {
+/** Relation save (contract v11): t_characters[主体].relations_json = {对象id: {关系, 备注, 亲近, 信任, 恐惧, 利用价值, 受欢迎度, 价值判断, 最近变化}}.
+ * shown = {rel_key: {关系性质, 备注}} the editor started from. A field equal to it was not touched by the user, so the
+ * stored value is kept (the editor's baseline is empty when scene_ui 人物.牵系簿 has no entry for the pair). */
+async function __mSaveRelations(drafts, time, stat, shown) {
     const known = __mKnownPeople(stat);
     const byFrom = {};
     for (const [k, d] of Object.entries(drafts)) {
         const [from, to] = __mRelKey(k, known);
         if (__mBad.has(from) || __mBad.has(to)) throw new Error('无效的人物ID');
         if ((from === 'jisi' && to === 'user') || from === to) throw new Error('jisi → user 由 姬姒.情意 结算，不可在此改写');
-        (byFrom[from] ??= []).push([to, d]);
+        (byFrom[from] ??= []).push([k, to, d]);
     }
     const M = await __mApi();
     const chars = await __mView(M, __M_CFG.charsTable);
-    const ops = [];
+    const ops = [], final = {};
     for (const [from, list] of Object.entries(byFrom)) {
         const row = chars[from];
         if (!__mObj(row)) throw new Error(`Memoria 人物表里找不到 ${from}，未写入`);
         const cur = __mParse(row[__M_CFG.relationsCol]);
         const rel = { ...(__mObj(cur) ? cur : {}) };
-        for (const [to, d] of list) {
+        for (const [k, to, d] of list) {
             const prev = __mObj(rel[to]) ? rel[to] : {};
-            const { 关系性质: _legacy, 更新时间: _t, ...keep } = prev;
-            rel[to] = { 关系: '', 备注: '', ...__mRelBase, ...keep, 关系: d.关系性质, 备注: d.备注, 最近变化: '用户手动编辑' };
+            const { 关系性质: legacy, 更新时间: _t, ...keep } = prev;
+            const base = __mObj(shown?.[k]) ? shown[k] : null;
+            const stored = typeof prev.关系 === 'string' ? prev.关系 : typeof legacy === 'string' ? legacy : null;
+            const 关系 = base && d.关系性质 === base.关系性质 && stored !== null ? stored : d.关系性质;
+            const 备注 = base && d.备注 === base.备注 && typeof prev.备注 === 'string' ? prev.备注 : d.备注;
+            final[k] = { 关系, 备注 };
+            rel[to] = { 关系: '', 备注: '', ...__mRelBase, ...keep, 关系, 备注, 最近变化: '用户手动编辑' };
         }
-        ops.push({ op: 'update', key: from, values: { [__M_CFG.relationsCol]: JSON.stringify(rel) } });
+        ops.push({ op: 'update', key: from, values: { [__M_CFG.relationsCol]: rel } });
     }
     await M.tables.write(__M_CFG.charsTable, ops);
     await __mPatchScene(M, __M_CFG.peopleKey, p => {
         p.牵系簿 = { ...(__mObj(p.牵系簿) ? p.牵系簿 : {}) };
-        for (const [k, d] of Object.entries(drafts)) {
-            const [from, to] = __mRelKey(k, known);
-            p.牵系簿[k] = { 主体: from, 对象: to, 关系性质: '', 关系: '', 备注: '', ...__mRelBase, ...(__mObj(p.牵系簿[k]) ? p.牵系簿[k] : {}), 关系性质: d.关系性质, 关系: d.关系性质, 备注: d.备注, 最近变化: '用户手动编辑' };
+        for (const k of Object.keys(drafts)) {
+            const [from, to] = __mRelKey(k, known), f = final[k];
+            p.牵系簿[k] = { 主体: from, 对象: to, 关系性质: '', 关系: '', 备注: '', ...__mRelBase, ...(__mObj(p.牵系簿[k]) ? p.牵系簿[k] : {}), 关系性质: f.关系, 关系: f.关系, 备注: f.备注, 最近变化: '用户手动编辑' };
         }
         return p;
     });
     const back = await __mView(M, __M_CFG.charsTable);
-    for (const [k, d] of Object.entries(drafts)) {
-        const [from, to] = __mRelKey(k, known);
+    for (const k of Object.keys(drafts)) {
+        const [from, to] = __mRelKey(k, known), f = final[k];
+        __mAssertDecoded(back[from]?.[__M_CFG.relationsCol], `人物 ${from} 的关系`);
         const r = __mParse(back[from]?.[__M_CFG.relationsCol])?.[to];
-        if (!__mObj(r) || r.关系 !== d.关系性质 || r.备注 !== d.备注) throw new Error('保存后未读回关系，请检查 Memoria；当前草稿已保留');
+        if (!__mObj(r) || r.关系 !== f.关系 || r.备注 !== f.备注) throw new Error('保存后未读回关系，请检查 Memoria；当前草稿已保留');
     }
 }
-try { window.__jisiV11 = { cfg: __M_CFG, unpack: __mUnpack, saveLayout: __mSaveLayout, saveRelations: __mSaveRelations, isLatest: __mIsLatest }; } catch {}
+/* ---- visible save feedback: toastr (ST's, outside the iframe) + an in-iframe toast that is replayed if the iframe is
+ * re-rendered right after the write (Memoria updates the floor variable, which can rebuild this message's iframe) ---- */
+const __M_NOTE_KEY = 'jisiV11.lastSave';
+function __mToastr() { try { if (window.toastr?.success) return window.toastr; } catch {} try { if (window.parent?.toastr?.success) return window.parent.toastr; } catch {} return null; }
+function __mErrText(e) {
+    if (e?.memoriaMissing) return '保存失败：Memoria 未连接，草稿未保存';
+    // duck-typed: Memoria's errors come from the parent window's realm, where instanceof Error is false
+    const m = e && typeof e === 'object' && typeof e.message === 'string' ? e.message.trim() : typeof e === 'string' ? e.trim() : '';
+    return m ? `保存失败：${m}` : '保存失败，草稿已保留';
+}
+function __mToast(kind, text) {
+    try {
+        const doc = document;
+        if (!doc?.body) return;
+        let box = doc.getElementById('jisi-v11-toast');
+        if (!box) {
+            box = doc.createElement('div');
+            box.id = 'jisi-v11-toast';
+            box.setAttribute('role', 'status');
+            box.setAttribute('aria-live', 'polite');
+            box.style.cssText = 'position:fixed;z-index:2147483000;left:50%;top:12px;transform:translateX(-50%);max-width:86%;padding:5px 14px;border-radius:999px;font:12px/1.5 NaikaiFont-SemiBold,"Microsoft YaHei",sans-serif;box-shadow:0 2px 8px #5b3a3c33;cursor:pointer;transition:opacity .25s;pointer-events:auto';
+            box.addEventListener('click', () => { box.style.opacity = '0'; });
+            doc.body.appendChild(box);
+        }
+        const c = kind === 'ok' ? ['var(--jt-303,#fffcf8f5)', 'var(--jt-009,#f8bbd9)', 'var(--jt-262,#c76589)']
+            : kind === 'warn' ? ['#fff8e6f5', '#e2b11f', '#8a6510'] : ['#fff1f2f5', '#e26d7f', '#b23a48'];
+        box.style.background = c[0]; box.style.border = `1px solid ${c[1]}`; box.style.color = c[2];
+        box.dataset.kind = kind;
+        box.textContent = text;
+        box.style.opacity = '1';
+        clearTimeout(box.__t);
+        box.__t = setTimeout(() => { box.style.opacity = '0'; }, kind === 'ok' ? 4000 : 9000);
+    } catch {}
+}
+function __mNotify(kind, text, msgId) {
+    __mToast(kind, text);
+    const T = __mToastr();
+    try { if (T) (kind === 'ok' ? T.success : kind === 'warn' ? T.warning : T.error).call(T, text, '姬姒-界面'); } catch {}
+    try { sessionStorage.setItem(__M_NOTE_KEY, JSON.stringify({ kind, text, msgId: msgId ?? null, at: Date.now() })); } catch {}
+}
+(function __mReplayNote() {
+    try {
+        const raw = sessionStorage.getItem(__M_NOTE_KEY);
+        if (!raw) return;
+        const n = JSON.parse(raw);
+        let id = -1; try { id = getCurrentMessageId(); } catch {}
+        if (!n || Date.now() - n.at > 15000 || (n.msgId != null && n.msgId !== id)) return;
+        sessionStorage.removeItem(__M_NOTE_KEY);
+        const show = () => __mToast(n.kind, n.text);
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', show, { once: true }); else show();
+    } catch {}
+})();
+try { window.__jisiV11 = { cfg: __M_CFG, unpack: __mUnpack, saveLayout: __mSaveLayout, saveRelations: __mSaveRelations, isLatest: __mIsLatest, notify: __mNotify, errText: __mErrText }; } catch {}
 /* ==== end adapter ==== */
